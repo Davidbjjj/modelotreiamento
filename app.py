@@ -3,6 +3,7 @@ Uso: python app.py  ->  http://localhost:8000
 """
 import json
 import logging
+import os
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -12,11 +13,13 @@ import joblib
 
 from treinar import MODELO, analisar_todas
 
-LOG_ARQUIVO = Path(__file__).with_name("rastreabilidade.log")
 log = logging.getLogger("rastreio")
 log.setLevel(logging.INFO)
 _fmt = logging.Formatter("%(asctime)s %(message)s")
-for _h in (logging.FileHandler(LOG_ARQUIVO, encoding="utf-8"), logging.StreamHandler()):
+_handlers = [logging.StreamHandler()]
+if not os.environ.get("VERCEL"):  # na Vercel o disco é somente leitura: o log vai pro stdout
+    _handlers.append(logging.FileHandler(Path(__file__).with_name("rastreabilidade.log"), encoding="utf-8"))
+for _h in _handlers:
     _h.setFormatter(_fmt)
     log.addHandler(_h)
 
