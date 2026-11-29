@@ -114,7 +114,8 @@ class Handler(BaseHTTPRequestHandler):
         tamanho = int(self.headers.get("Content-Length", 0))
         bruto = self.rfile.read(tamanho)
         self._iniciar({"bytes": tamanho, "corpo": bruto.decode("utf-8", "replace")})
-        if self.path != "/analisar":
+        # na Vercel o rewrite entrega o path de destino (/api/index) em vez de /analisar
+        if self.path.split("?")[0] not in ("/analisar", "/api/index"):
             return self._enviar(404, "text/plain", b"nao encontrado")
         try:
             texto = json.loads(bruto).get("texto", "")
