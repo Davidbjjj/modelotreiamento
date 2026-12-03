@@ -49,5 +49,36 @@ def main(n=3000):
         print("\n-- esperado:", orig, "\n   obtido:  ", obt, "\n   cabeçalho:", cab)
 
 
+def discursivas(n_jornal=5000):
+    """Regra das questões discursivas: (1) nenhuma questão objetiva dos CSVs pode virar DISCURSIVA;
+    (2) notícias numeradas ("3. texto...") não podem passar como questão (falso positivo da regra)."""
+    import joblib
+    import pandas as pd
+    from pathlib import Path
+    from treinar import MODELO, PISO_DISCURSIVA, analisar_todas, eh_discursiva, parece_discursiva
+
+    rng = random.Random(2)
+    pares = [p for p in ler_questoes() if len(p[1].split(" | ")) >= 4]
+    amostra = rng.sample(pares, 5000)
+    viraram = [perg for perg, alt in amostra
+               if eh_discursiva(f"1. {perg.strip()}\n" + "\n".join(a.strip() for a in alt.split(" | ")))]
+    print(f"objetivas (com alternativas) marcadas como DISCURSIVA: {len(viraram)}/{len(amostra)}")
+    for v in viraram[:3]:
+        print("   ", v[:120].replace("\n", " "))
+    # sem as alternativas (como quando elas estão em imagem): o back ainda tenta ler as alternativas da imagem
+    sem_alt = sum(eh_discursiva(f"1. {perg.strip()}") for perg, _ in amostra)
+    print(f"enunciados de objetivas sem as alternativas marcados como DISCURSIVA: {sem_alt}/{len(amostra)}")
+
+    modelo = joblib.load(MODELO)
+    j = pd.read_csv(Path(__file__).with_name("jornal.csv"), usecols=["text"], nrows=60000).dropna()
+    textos = j["text"].sample(n_jornal, random_state=3).str.slice(0, 1200).tolist()
+    numeradas = [f"{rng.randint(1, 40)}. {t}" for t in textos]
+    regra = sum(parece_discursiva(t) for t in numeradas)
+    print(f"notícias numeradas que a regra aceitaria (sem piso): {regra}/{len(numeradas)}")
+    fp = sum(r["is_question"] for t in numeradas for r in analisar_todas(t, modelo)[:1])
+    print(f"notícias numeradas aceitas como questão (piso {PISO_DISCURSIVA}): {fp}/{len(numeradas)}")
+
+
 if __name__ == "__main__":
-    main()
+    import sys
+    discursivas() if "--discursivas" in sys.argv else main()

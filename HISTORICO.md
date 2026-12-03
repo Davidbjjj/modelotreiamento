@@ -90,13 +90,48 @@ Resultado: 100% de acerto no conjunto de teste e um site de duas colunas (entrad
 
 Com o texto do seu OCR, o resultado ficou: 3 questões, cada uma com cabeçalho `N. (BANCA - ANO)`, enunciado completo e 5 alternativas limpas. Você confirmou que funcionou.
 
+## Problema 3 — lista de exercícios discursiva (sem alternativas)
+
+**O que você viu:** numa lista de Mecânica dos Sólidos (14 questões "Determine…", com "(Resposta: 125,4 kN.)" no fim), só 4 questões saíram, e erradas.
+
+**Diagnóstico:**
+
+1. **Classificador:** só viu questões com a)–e) contra notícias. Para "7. … determine a tensão normal na barra" ele dava de 0,08 a 0,37, e a questão era descartada.
+2. **Extrator:** os subitens do enunciado ("determine (a) a tensão em AB e (b) em BC") viravam alternativas A/B/C.
+3. A resposta "(Resposta: …)" ficava no enunciado; "(Respostas: (a) 87,7 MPa (b) …)" era lida como uma segunda questão.
+4. "12 O elemento…" (número sem ponto) não abria questão; a capa ("Curso:/Professor:/Aluno:") grudava na questão 1 e as referências na 14.
+
+**O que foi feito (v4, sem retreino; o `modelo.joblib` é o mesmo):**
+
+- Saída nova: `tipo` (`OBJETIVA` | `CERTO_ERRADO` | `DISCURSIVA`) e `resposta` (texto; `""` quando há "Resposta:" mas o valor está em imagem; `null` sem resposta).
+- `eh_discursiva()`: sem alternativas (subitens "(a) (b)" não contam), sem palavras de objetiva (assinale, alternativa, julgue…) e com comando de exercício (imperativo no início de frase/depois de vírgula, infinitivo no início de frase, pergunta no fim) ou resposta escrita.
+- `parece_discursiva()` no `analisar_todas`: bloco rejeitado pelo classificador (p ≥ 0,02) vira questão se for discursiva **e** tiver número de questão ou "Resposta:".
+- `separar_resposta()`: tira a resposta e o "Fonte: (…)" (que vai para o fim do enunciado).
+- Segmentação: "12 O" só como a próxima exata da sequência; capa não gruda; corte em "Referências bibliográficas".
+- Correção: `ler_questoes()` procurava `questoesAdministrativoCespe.csv` na raiz, que não existe mais (está em `QuestoesCespeFCC/`). `treinar.py` e `avaliar.py` quebravam.
+
+**Como foi validado:**
+
+| Medida | Antes | Depois |
+|---|---|---|
+| Lista de Mecânica (14 questões) | 4 extraídas, todas erradas | 14 DISCURSIVA, 9 respostas em texto + 4 em imagem (no back) |
+| `avaliar.py` (objetivas reais) | 989/1000 · 99,9% · 99,8% | igual |
+| Objetivas com alternativas marcadas DISCURSIVA (`--discursivas`) | — | 0/5000 |
+| Notícias com "N. " na frente aceitas como questão | 1/5000 | 7/5000 |
+
+O último número é um teste de estresse (notícia não costuma vir numerada); os 7 casos são frases como "Clique aqui e resolva as 90 questões".
+
+**No NotEasy (back):** `DISCURSIVA` é guardada como a Certo/Errado: opções fixas "Acertei/Errei" e gabarito 0. A resposta esperada fica em `explicacao`; a imagem logo abaixo de "Respostas:" fica como imagem da resposta. Na sessão o aluno escreve um rascunho, abre a resposta esperada e marca se acertou. Nota, desempenho e revisão funcionam sem caso especial.
+
 ---
 
 ## Limitações conhecidas
 
+- **Discursivas são reconhecidas por regra, não pelo classificador.** Para o classificador aprender, faltam exemplos reais de questões discursivas (listas, provas abertas) no treino. Com algumas centenas, dá para incluí-las como positivos e retreinar.
+
 - **Os "100%" do treino não medem desempenho real.** O teste do classificador usa o mesmo tipo de dado do treino (CSV de questões vs. notícias). Só o `avaliar.py` e os seus testes com texto real mostram o comportamento de verdade.
 - **Negativos são só notícias.** Leis, resumos teóricos, artigos e textos de apoio podem ser classificados errado. Faltam exemplos desse tipo.
-- **Questões sem alternativas a)–e)** (ex.: Certo/Errado do Cespe) provavelmente não são reconhecidas pelo classificador.
+- **Questões Certo/Errado do Cespe** (sem a)–e)) provavelmente não são reconhecidas pelo classificador. As discursivas passaram a ser reconhecidas pela regra do Problema 3.
 - **Questões sem numeração coladas em sequência:** o texto da seguinte vai parar na última alternativa da anterior.
 - **9 de 1.000 grupos** de teste não foram segmentados corretamente e não foram analisados um a um.
 - **Cabeçalho/enunciado são regras**, não aprendizado: um formato novo (outro padrão de numeração, outras bancas) pode exigir ajuste no código.
@@ -114,5 +149,6 @@ Com o texto do seu OCR, o resultado ficou: 3 questões, cada uma com cabeçalho 
 ```
 python treinar.py          # treina e salva modelo.joblib
 python avaliar.py          # mede a separação enunciado/alternativas
+python avaliar.py --discursivas   # regra das discursivas: objetivas e notícias que ela pegaria por engano
 python app.py              # abre o site em http://localhost:8000
 ```

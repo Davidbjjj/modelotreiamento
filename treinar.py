@@ -43,7 +43,11 @@ RUIDO_RE = re.compile(
 # onde o conteúdo de questões acaba: cartão-resposta / máscara de correção / instruções de preenchimento
 CORTE_RE = re.compile(
     r"(?mi)^[ \t]*(?:-[ \t]*leia cada quest[ãa]o\b|cadernos? de atividades\b|cart[ãa]o[- ]resposta\b"
-    r"|m[áa]scara de corre[çc][ãa]o\b)")
+    r"|m[áa]scara de corre[çc][ãa]o\b|refer[êe]ncias(?:[ \t]+bibliogr[áa]ficas)?[ \t]*:?[ \t]*$"
+    r"|bibliografia[ \t]*:?[ \t]*$)")
+# rótulos de cabeçalho de lista/prova ("Curso:", "Professor:", "Aluno:", "Data:")
+CAPA_RE = re.compile(
+    r"(?im)^[ \t]*(?:curso|professor[a]?|disciplina|alun[oa]|nome|data|turma|matr[íi]cula|per[íi]odo|semestre)[ \t]*:")
 # "N. (BANCA - ANO) enunciado..." com texto de verdade (>= 40 caracteres): questão cujas alternativas são imagem
 PARECE_ENUNCIADO_RE = re.compile(
     r"(?s)^\s*\d{1,3}\s*[.\)]\s*(?:\([^)\n]{2,40}\)\s*\S.{39,}"      # "N. (BANCA - ANO) enunciado"
@@ -56,13 +60,47 @@ PREFIXO_RE = re.compile(
 # linha de metadados só se citar banca ou rótulo explícito (um ano solto aparece em enunciados)
 META_RE = re.compile(
     r"(\b(cespe|cebraspe|fgv|fcc|vunesp|cesgranrio|ibfc|fundatec)\b|^(ano|órgão|cargo|prova|concurso|banca)\s*:)", re.I)
+# "12 O elemento ABC..." (número sem ponto/parêntese): só abre questão se for exatamente a próxima da sequência
+INICIO_SEM_PONTO_RE = re.compile(r"(?m)^[ \t]*(\d{1,3})[ \t]+(?=[A-ZÁÉÍÓÚÂÊÔÃÕÇ][a-záéíóúâêôãõç]?)")
+
+# ---- questões discursivas (listas de exercícios, provas abertas): sem alternativas, com comando de resolução
+# Imperativo ("Determine", "Calcule"): no início de frase, depois de vírgula ou de "e" ("Sabendo que P = 500 N,
+# determine..."). No meio da frase é subjuntivo de notícia ("que o país apresente", "caso alguém resolva")
+IMPERATIVO_RE = re.compile(
+    r"(?i)(?:^|[.;:?!][ \t]*|,[ \t]*|\n[ \t]*|(?<![\wÀ-ú])e[ \t]+)(?:determine|calcule|explique|justifique|demonstre|mostre|prove|resolva|desenvolva|descreva"
+    r"|encontre|obtenha|esboce|desenhe|trace|compare|discorra|comente|defina|cite|liste|elabore|redija|escreva"
+    r"|estime|verifique|deduza|construa|implemente|dimensione|projete|analise|discuta|apresente|enumere"
+    r"|diferencie|caracterize|conceitue|interprete|represente|expresse|esquematize|avalie|compute|simule|plote"
+    r"|determinem|calculem|expliquem|justifiquem|resolvam|descrevam)(?![\wÀ-ú])")
+# Infinitivo ("Determinar a tensão..."): comum em notícia ("vai analisar"), por isso só no início de frase
+INFINITIVO_RE = re.compile(
+    r"(?i)(?:^|[.;:?!]\s+|\n\s*)(?:determinar|calcular|explicar|justificar|demonstrar|mostrar|provar|resolver"
+    r"|desenvolver|descrever|encontrar|obter|esboçar|desenhar|traçar|comparar|discorrer|comentar|definir|citar"
+    r"|listar|elaborar|redigir|escrever|estimar|verificar|deduzir|construir|implementar|dimensionar|projetar"
+    r"|analisar|discutir|apresentar|enumerar|diferenciar|caracterizar|conceituar|interpretar|representar"
+    r"|expressar|esquematizar|avaliar|computar|simular|plotar)(?![\wÀ-ú])")
+# palavras de questão objetiva / certo-errado: com elas a questão não é discursiva (as alternativas podem estar
+# em imagem, e o back tenta lê-las de lá)
+OBJETIVA_RE = re.compile(
+    r"(?i)(?<![\wÀ-ú])(?:assinal\w*|alternativas?|marque|julgue|certo\s+ou\s+errado"
+    r"|op[çc](?:ão|ões|ao|oes)\s+(?:correta|incorreta|errada|verdadeira|falsa)s?"
+    r"|itens?\s+(?:a\s+seguir|abaixo|corretos?|incorretos?))(?![\wÀ-ú])")
+# "(Resposta: 125,4 kN.)", "(Respostas: (a) 87,7 MPa ...)", "Resposta:" com o valor na linha seguinte (ou em imagem)
+RESPOSTA_RE = re.compile(r"(?i)(\(\s*)?(?<![\wÀ-ú])(?:respostas?|resp\.)[ \t]*[:\-–][ \t]*")
+# "Fonte: (BEER et al., 2011)": crédito da figura, não é enunciado nem resposta
+FONTE_RE = re.compile(r"(?im)^[ \t]*fonte[ \t]*:[^\n]*$\n?")
 
 
 # ---------------------------------------------------------------- dados / treino
 def ler_questoes():
     import pandas as pd  # só no treino: fora do bundle do deploy
     """Lê todos os CSVs de questões (alguns não têm linha de cabeçalho)."""
-    arquivos = ["questoesAdministrativoCespe.csv"] + sorted(glob.glob("QuestoesCespeFCC/*.csv"))
+    base = Path(__file__).parent
+    arquivos = sorted(glob.glob(str(base / "QuestoesCespeFCC" / "*.csv")))
+    # o CSV avulso de Administrativo/Cespe é o mesmo que já está na pasta: só entra se não estiver lá
+    avulso = base / "questoesAdministrativoCespe.csv"
+    if avulso.exists() and not any(Path(f).name == avulso.name for f in arquivos):
+        arquivos.insert(0, str(avulso))
     pares = []
     for f in arquivos:
         d = pd.read_csv(f, header=None, names=["p", "a", "r", "ano"], dtype=str)
@@ -125,7 +163,7 @@ def carregar_dados():
     rng = random.Random(0)
     pares = ler_questoes()
     pos = [formatar(p, a, rng) for p, a in pares]
-    j = pd.read_csv("jornal.csv", usecols=["title", "text"], nrows=200000).dropna()
+    j = pd.read_csv(Path(__file__).with_name("jornal.csv"), usecols=["title", "text"], nrows=200000).dropna()
     j = j.sample(min(N_JORNAL, len(j)), random_state=0)
     textos = (j["title"] + "\n" + j["text"]).str.slice(0, 3000).tolist()
     neg = textos[:]
@@ -234,6 +272,8 @@ def separar_por_alternativas(t):
             i = marcas.index(seq[-1]) + 1
         else:
             i += 1
+    # "(Respostas: (a) 87,7 MPa. (b) 19,51 MPa.)": itens da resposta de uma discursiva, não uma nova questão
+    grupos = [g for g in grupos if not re.search(r"(?i)(?:respostas?|resp\.)[ \t]*[:\-–][ \t]*\(?$", t[:g[0].start()])]
     if len(grupos) < 2:
         return None
 
@@ -294,12 +334,22 @@ def separar_questoes(texto):
     # só "Questão 2" com quebra de linha pode ficar sem texto na mesma linha
     cands = [m for m in INICIO_RE.finditer(t)
              if t[m.end():].split("\n", 1)[0].strip() or re.match(r"(?i)\s*quest", m.group(0))]
+    cands = [(m, False) for m in cands]
+    ja = {m.start() for m, _ in cands}
+    cands += [(m, True) for m in INICIO_SEM_PONTO_RE.finditer(t) if m.start() not in ja]
+    cands.sort(key=lambda c: c[0].start())
     # mantém só uma numeração crescente (1,2,3...) para não cortar em números soltos
     # Também aceita: recomeço em 1 (nova atividade/seção) e questão fora de ordem ("10." antes de "9.",
     # comum quando o PDF tem duas colunas)
     escolhidos, ultimo, vistos = [], 0, set()
-    for m in cands:
+    for m, sem_ponto in cands:
         n = int(m.group(1))
+        if sem_ponto:  # "12 O elemento": sem pontuação, só vale como a próxima exata da sequência
+            if escolhidos and n == ultimo + 1:
+                escolhidos.append(m)
+                vistos.add(n)
+                ultimo = n
+            continue
         reinicio = n == 1 and ultimo > 1
         fora_de_ordem = ultimo - 3 <= n < ultimo and n not in vistos
         if reinicio:
@@ -319,6 +369,8 @@ def separar_questoes(texto):
         # apresentação de caderno não é, e não pode ser colado na questão 1
         if achar_alternativas(antes)[1]:
             blocos.insert(0, antes)
+        elif len(CAPA_RE.findall(antes)) >= 2:
+            pass  # "Curso: ... Professor: ... Aluno: ... Data:": cabeçalho de lista, não é parte da questão 1
         elif len(antes) <= 400:
             blocos[0] = antes + "\n" + blocos[0]
     blocos = anexar_textos_de_apoio(blocos)
@@ -327,7 +379,7 @@ def separar_questoes(texto):
     for b in blocos:
         # Questão numerada sem alternativas no texto (alternativas em imagem) continua sendo uma questão:
         # só texto sem número (apoio) é anexado à seguinte
-        if achar_alternativas(b)[1] or INICIO_RE.match(b):
+        if achar_alternativas(b)[1] or INICIO_RE.match(b) or INICIO_SEM_PONTO_RE.match(b):
             saida.append((pendente + "\n" + b).strip() if pendente else b)
             pendente = ""
         else:
@@ -340,9 +392,62 @@ def separar_questoes(texto):
     return separar_por_alternativas(t) or saida or [t]
 
 
+def separar_resposta(t):
+    """Tira do fim da questão a resposta esperada e as linhas "Fonte: (...)".
+    Retorna (texto_sem_elas, resposta, fontes). resposta é None sem marcador "Resposta:" e "" quando o marcador
+    existe mas o valor não veio no texto (está numa imagem logo abaixo)."""
+    fontes = [f.strip() for f in FONTE_RE.findall(t)]
+    t = FONTE_RE.sub("", t).strip()
+    marcas = list(RESPOSTA_RE.finditer(t))
+    if not marcas:
+        return t, None, fontes
+    m = marcas[-1]
+    antes = t[: m.start()].rstrip()
+    if len(PREFIXO_RE.sub("", antes, count=1).strip()) < 15:   # "Resposta:" no começo não fecha enunciado
+        return t, None, fontes
+    resposta = t[m.end():].strip()
+    if m.group(1):                                          # "(Resposta: 125,4 kN.)" -> sem o ")" que fecha
+        resposta = re.sub(r"\)\s*[.;]?\s*$", "", resposta).strip()
+    return antes, limpar(resposta), fontes
+
+
+def tem_comando(texto):
+    """Comando de exercício discursivo: "Determine...", "calcule...", "Determinar a tensão..." ou uma pergunta
+    no fim ("Qual é a tensão na barra?"); um "?" no meio do texto é citação de notícia."""
+    return bool(IMPERATIVO_RE.search(texto) or INFINITIVO_RE.search(texto)
+                or re.search(r"\?[\s\"'”»)]*$", texto))
+
+
+def alternativas_reais(t, resposta=None):
+    """achar_alternativas, sem contar os subitens "(a) ... (b) ..." do enunciado de uma questão discursiva
+    ("determine (a) a tensão em AB e (b) a tensão em BC"). Subitem: menos de 4 itens (ou resposta escrita
+    no texto), comando de resolução antes deles e nenhuma palavra de questão objetiva."""
+    ini, alts = achar_alternativas(t)
+    if not alts:
+        return None, []
+    enunciado = t[:ini]
+    if OBJETIVA_RE.search(enunciado) or not tem_comando(enunciado):
+        return ini, alts
+    if len(alts) < 4 or (resposta and not re.fullmatch(r"\(?[a-eA-E]\)?\.?", resposta)):
+        return None, []
+    return ini, alts
+
+
+def eh_discursiva(t):
+    """Questão aberta: sem alternativas (subitens "(a) (b)" não contam), sem palavra de questão objetiva e com
+    comando de resolução ou resposta escrita no fim."""
+    sem, resposta, _ = separar_resposta(t)
+    if alternativas_reais(sem, resposta)[1] or OBJETIVA_RE.search(sem):
+        return False
+    corpo = PREFIXO_RE.sub("", sem, count=1).strip()
+    return len(corpo) >= 30 and (resposta is not None or tem_comando(corpo))
+
+
 def extrair(texto):
     """Separa cabeçalho, enunciado e alternativas de UMA questão."""
     t = texto.strip()
+    if eh_discursiva(t):
+        return extrair_discursiva(t)
     ini, alts = achar_alternativas(t)
     if alts:
         corpo = t[:ini]
@@ -351,7 +456,34 @@ def extrair(texto):
         corpo = t
         certo_errado = re.search(r"\bcerto\b", t, re.I) and re.search(r"\berrado\b", t, re.I)
         alternativas = ["C) Certo", "E) Errado"] if certo_errado else []
+    cabecalho, enunciado = separar_cabecalho(corpo)
+    return {
+        "cabecalho": cabecalho,
+        "enunciado": enunciado,
+        "alternativas": alternativas,
+        "tipo": "CERTO_ERRADO" if alternativas == ["C) Certo", "E) Errado"] else "OBJETIVA",
+        "resposta": None,
+    }
 
+
+def extrair_discursiva(t):
+    """Questão aberta: enunciado inteiro (com os subitens "(a) (b)"), sem alternativas, e a resposta esperada
+    ("(Resposta: 125,4 kN.)") separada do enunciado. O crédito "Fonte: ..." fica no fim do enunciado."""
+    sem, resposta, fontes = separar_resposta(t)
+    cabecalho, enunciado = separar_cabecalho(sem)
+    if fontes:
+        enunciado += "\n\n" + "\n".join(fontes)
+    return {
+        "cabecalho": cabecalho,
+        "enunciado": enunciado,
+        "alternativas": [],
+        "tipo": "DISCURSIVA",
+        "resposta": resposta,
+    }
+
+
+def separar_cabecalho(corpo):
+    """(cabeçalho, enunciado) do texto da questão sem as alternativas."""
     # cabeçalho: numeração e "(BANCA - ANO)" no começo; o resto da frase é enunciado
     m = PREFIXO_RE.match(corpo)
     cab = [m.group(0).strip()] if m and m.group(0).strip() else []
@@ -368,11 +500,20 @@ def extrair(texto):
             cab.append(linhas.pop(0).strip())
         else:
             break
-    return {
-        "cabecalho": " ".join(cab) or "Não informado",
-        "enunciado": limpar("\n".join(linhas)),
-        "alternativas": alternativas,
-    }
+    return " ".join(cab) or "Não informado", limpar("\n".join(linhas))
+
+
+# piso do classificador para a regra das discursivas (medido em avaliar.py --discursivas: notícias numeradas)
+PISO_DISCURSIVA = 0.02
+
+
+def parece_discursiva(b):
+    """Bloco que o classificador rejeitou, mas é questão discursiva: além de eh_discursiva, precisa começar com
+    número de questão ou trazer a resposta escrita ("Resposta: ...")."""
+    if not eh_discursiva(b):
+        return False
+    sem, resposta, _ = separar_resposta(b)
+    return resposta is not None or bool(INICIO_RE.match(sem) or INICIO_SEM_PONTO_RE.match(sem))
 
 
 def analisar_todas(texto, modelo=None):
@@ -388,6 +529,10 @@ def analisar_todas(texto, modelo=None):
         # depende das alternativas e a descartaria; o que a identifica aqui é o número + o enunciado
         # (piso de 0,05: texto comum com um "1. ...?" não vira questão; as que se perdem têm 0,08 a 0,25)
         if 0.05 <= p < 0.5 and not alternativas_com_texto(b) and PARECE_ENUNCIADO_RE.match(so_o_enunciado(b)):
+            p = 0.5
+        # Questão discursiva (lista de exercícios): o classificador só viu questões com alternativas a)-e) e dá
+        # 0,08 a 0,37 a um "7. ... determine a tensão normal na barra. (Resposta: - 4,97 MPa.)"
+        if PISO_DISCURSIVA <= p < 0.5 and parece_discursiva(b):
             p = 0.5
         if p < 0.5:
             saida.append({"is_question": False, "probabilidade": float(p)})
