@@ -561,10 +561,15 @@ def parece_discursiva(b):
     return resposta is not None or bool(INICIO_RE.match(sem) or INICIO_SEM_PONTO_RE.match(sem))
 
 
-def analisar_todas(texto, modelo=None):
+def analisar_todas(texto, modelo=None, gabarito_texto=None):
     """Segmenta o texto em questões, classifica e estrutura cada uma."""
     modelo = modelo or joblib.load(MODELO)
     texto_sem_gabarito, gabarito = separar_gabarito(texto)
+    if gabarito_texto:
+        _, gabarito_separado = separar_gabarito(
+            "Gabarito\n" + str(gabarito_texto).strip()
+        )
+        gabarito.update(gabarito_separado)
     blocos = [CORTE_RE.split(b, maxsplit=1)[0].strip()
               for b in separar_questoes(RUIDO_RE.sub("", texto_sem_gabarito))]
     blocos = [b for b in blocos if b] or [""]
