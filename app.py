@@ -39,6 +39,7 @@ main{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:16px 24px}
 section{background:#fff;border-radius:8px;padding:16px;box-shadow:0 1px 3px #0002}
 h2{margin:0 0 8px;font-size:15px;color:#1f3a5f}
 textarea{width:100%;height:420px;padding:10px;font:14px/1.4 system-ui;border:1px solid #ccd;border-radius:6px;resize:vertical}
+#gabarito{height:120px;margin-top:8px}
 button{margin-top:10px;padding:10px 20px;background:#1f3a5f;color:#fff;border:0;border-radius:6px;font-size:15px;cursor:pointer}
 button:hover{background:#2c5282}
 .tag{display:inline-block;padding:3px 10px;border-radius:12px;font-size:13px;font-weight:600;color:#fff}
@@ -54,6 +55,8 @@ details{margin-top:16px}pre{background:#f0f2f5;padding:10px;border-radius:6px;ov
 <main>
 <section><h2>Texto de entrada</h2>
 <textarea id="entrada" placeholder="Cole aqui a questão (ou qualquer texto)..."></textarea>
+<h2>Gabarito separado (opcional)</h2>
+<textarea id="gabarito" placeholder="Exemplo:\n1)D\n2)C\n7)ERRADO\n8)CERTO"></textarea>
 <button onclick="enviar()">Estruturar</button></section>
 <section><h2>Resultado</h2><div id="saida" class="vazio">O resultado aparece aqui.</div></section>
 </main>
@@ -61,9 +64,10 @@ details{margin-top:16px}pre{background:#f0f2f5;padding:10px;border-radius:6px;ov
 const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 async function enviar(){
   const texto=document.getElementById('entrada').value.trim();
+  const gabarito=document.getElementById('gabarito').value.trim();
   const out=document.getElementById('saida');
   if(!texto){out.innerHTML='<span class="vazio">Digite um texto.</span>';return}
-  const r=await fetch('/analisar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({texto})});
+  const r=await fetch('/analisar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({texto,gabarito})});
   const lista=await r.json();
   let h=lista.length>1?`<small>${lista.length} blocos encontrados</small>`:'';
   lista.forEach((d,i)=>{
@@ -119,8 +123,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?")[0] not in ("/analisar", "/api/index"):
             return self._enviar(404, "text/plain", b"nao encontrado")
         try:
-            texto = json.loads(bruto).get("texto", "")
-            resultado = analisar_todas(texto, modelo)
+            dados = json.loads(bruto)
+            texto = dados.get("texto", "")
+            gabarito = dados.get("gabarito", "")
+            resultado = analisar_todas(texto, modelo, gabarito_texto=gabarito)
         except Exception:
             log.exception("ERRO     id=%s", self._rid)
             return self._enviar(500, "text/plain", b"erro interno")
