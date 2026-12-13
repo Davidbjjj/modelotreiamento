@@ -72,7 +72,8 @@ async function enviar(){
       ?`<span class="tag sim">${lista.length>1?'Questão '+(i+1)+': ':''}É questão de concurso</span> <small>${pct}</small>
         <div class="campo"><b>Cabeçalho</b><div>${esc(d.cabecalho)}</div></div>
         <div class="campo"><b>Enunciado</b><div>${esc(d.enunciado)||'<span class="vazio">Não encontrado</span>'}</div></div>
-        <div class="campo"><b>Alternativas</b>${d.alternativas.length?'<ul>'+d.alternativas.map(a=>'<li>'+esc(a)+'</li>').join('')+'</ul>':'<div class="vazio">Nenhuma detectada</div>'}</div>`
+    <div class="campo"><b>Alternativas</b>${d.alternativas.length?'<ul>'+d.alternativas.map(a=>'<li>'+esc(a)+'</li>').join('')+'</ul>':'<div class="vazio">Nenhuma detectada</div>'}</div>
+    ${d.resposta?`<div class="campo"><b>Gabarito</b><div>${esc(d.resposta)}</div></div>`:''}`
       :`<span class="tag nao">Não é questão de concurso</span> <small>${pct}</small>`)+`</div>`;
   });
   h+=`<details><summary>JSON</summary><pre>${esc(JSON.stringify(lista,null,2))}</pre></details>`;

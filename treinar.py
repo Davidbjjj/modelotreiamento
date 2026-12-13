@@ -62,6 +62,7 @@ META_RE = re.compile(
     r"(\b(cespe|cebraspe|fgv|fcc|vunesp|cesgranrio|ibfc|fundatec)\b|^(ano|órgão|cargo|prova|concurso|banca)\s*:)", re.I)
 # "12 O elemento ABC..." (número sem ponto/parêntese): só abre questão se for exatamente a próxima da sequência
 INICIO_SEM_PONTO_RE = re.compile(r"(?m)^[ \t]*(\d{1,3})[ \t]+(?=[A-ZÁÉÍÓÚÂÊÔÃÕÇ][a-záéíóúâêôãõç]?)")
+QUESTAO_RE = re.compile(r"(?im)^[ \t]*(?:quest[ãa]o)[ \t]+(\d{1,3})\b")
 
 # ---- questões discursivas (listas de exercícios, provas abertas): sem alternativas, com comando de resolução
 # Imperativo ("Determine", "Calcule"): no início de frase, depois de vírgula ou de "e" ("Sabendo que P = 500 N,
@@ -252,6 +253,47 @@ def fim_da_ultima(t, seq):
 GABARITO_RE = re.compile(r"^\s*(gabarito|respostas?)\b", re.I)
 
 
+GABARITO_TITULO_RE = re.compile(
+    r"(?im)^[ \t]*(gabarito|respostas?(?:[ \t]+comentadas?)?|chave(?:[ \t]+de[ \t]+respostas?)?)"
+    r"(?:[ \t]*:[ \t]*)?(?:[ \t]*$)",
+)
+
+
+def separar_gabarito(texto):
+    """Separa o bloco de gabarito das questões e retorna (texto_sem_gabarito, respostas)."""
+    titulo = GABARITO_TITULO_RE.search(texto)
+    if titulo:
+        fim_titulo = titulo.end()
+        resto = texto[fim_titulo:].strip()
+        texto_questoes = texto[: titulo.start()].strip()
+    else:
+        titulo = re.search(
+            r"(?i)\b(?:gabarito|respostas?[ \t]+comentadas?|chave[ \t]+de[ \t]+respostas?)\b",
+            texto,
+        )
+        if not titulo:
+            return texto, {}
+        texto_questoes = texto[: titulo.start()].strip()
+        resto = texto[titulo.end():].strip()
+
+    respostas = {}
+    pares = re.finditer(
+        r"(?<![\wÀ-ú])"
+        r"(?:quest[aã]o[ \t]*)?"
+        r"(\d{1,3})"
+        r"[ \t]*(?:[)\].:=\-–]|-)?[ \t]*"
+        r"(?:alternativa[ \t]+)?"
+        r"(A|B|C|D|E|CERTO|ERRADO|CORRETA|INCORRETA)\b",
+        resto,
+        re.I,
+    )
+    for m in pares:
+        numero = int(m.group(1))
+        resposta = m.group(2).upper()
+        respostas[numero] = resposta
+    return texto_questoes, respostas
+
+
 def separar_por_alternativas(t):
     """Divide questões sem numeração: cada sequência a)-e) fecha uma questão e o que vem
     depois dela já é o enunciado da próxima. Retorna None se houver menos de 2 questões."""
@@ -337,6 +379,8 @@ def separar_questoes(texto):
     cands = [(m, False) for m in cands]
     ja = {m.start() for m, _ in cands}
     cands += [(m, True) for m in INICIO_SEM_PONTO_RE.finditer(t) if m.start() not in ja]
+    ja = {m.start() for m, _ in cands}
+    cands += [(m, False) for m in QUESTAO_RE.finditer(t) if m.start() not in ja]
     cands.sort(key=lambda c: c[0].start())
     # mantém só uma numeração crescente (1,2,3...) para não cortar em números soltos
     # Também aceita: recomeço em 1 (nova atividade/seção) e questão fora de ordem ("10." antes de "9.",
@@ -379,7 +423,8 @@ def separar_questoes(texto):
     for b in blocos:
         # Questão numerada sem alternativas no texto (alternativas em imagem) continua sendo uma questão:
         # só texto sem número (apoio) é anexado à seguinte
-        if achar_alternativas(b)[1] or INICIO_RE.match(b) or INICIO_SEM_PONTO_RE.match(b):
+        if (achar_alternativas(b)[1] or INICIO_RE.match(b) or INICIO_SEM_PONTO_RE.match(b)
+                or QUESTAO_RE.match(b)):
             saida.append((pendente + "\n" + b).strip() if pendente else b)
             pendente = ""
         else:
@@ -519,8 +564,9 @@ def parece_discursiva(b):
 def analisar_todas(texto, modelo=None):
     """Segmenta o texto em questões, classifica e estrutura cada uma."""
     modelo = modelo or joblib.load(MODELO)
+    texto_sem_gabarito, gabarito = separar_gabarito(texto)
     blocos = [CORTE_RE.split(b, maxsplit=1)[0].strip()
-              for b in separar_questoes(RUIDO_RE.sub("", texto))]
+              for b in separar_questoes(RUIDO_RE.sub("", texto_sem_gabarito))]
     blocos = [b for b in blocos if b] or [""]
     probs = modelo.predict_proba(blocos)[:, 1]
     saida = []
@@ -537,7 +583,16 @@ def analisar_todas(texto, modelo=None):
         if p < 0.5:
             saida.append({"is_question": False, "probabilidade": float(p)})
         else:
-            saida.append({"is_question": True, "probabilidade": float(p), **extrair(b)})
+            resultado = extrair(b)
+            numero = INICIO_RE.match(b)
+            if not numero:
+                numero = QUESTAO_RE.search(b)
+            numero = int(numero.group(1)) if numero else None
+            resposta = gabarito.get(numero)
+            if resposta in ("C", "E") and resultado["tipo"] == "CERTO_ERRADO":
+                resposta = "CERTO" if resposta == "C" else "ERRADO"
+            resultado["resposta"] = resposta
+            saida.append({"is_question": True, "probabilidade": float(p), **resultado})
     return saida
 
 
