@@ -10,6 +10,7 @@ import json
 import random
 import re
 import sys
+from collections import Counter
 
 import joblib
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -23,18 +24,24 @@ from pathlib import Path
 
 MODELO = str(Path(__file__).with_name("modelo.joblib"))
 N_JORNAL = 20000
+N_DIFICEIS = 9000
 BANCAS = ["FCC", "CESPE", "CEBRASPE", "FGV", "VUNESP", "UEL", "CESGRANRIO", "IBFC", "FUNDATEC"]
 
 ALT_RE = re.compile(r"(?:^|\s)\(?([a-eA-E])[\)\.]\s+")
 # início de questão: "1.", "1)", "Questão 1", "QUESTÃO 1 -" no começo de linha
 # (o "1.º SÉRIE" de capa é ordinal, não questão: o º/ª logo após o ponto descarta o candidato)
-INICIO_RE = re.compile(r"(?mi)^[ \t]*(?:quest[ãa]o[ \t]*)?(\d{1,3})[ \t]*(?:[.\)\-–:](?![ºª°])|(?=\n))[ \t]*")
+# Aceita também "Q1.", "Questão nº 1" e "(1)". Depois do separador não pode vir ordinal (º ª °) nem dígito: "8.112/1990" ou
+# "2.500 reais" no começo de uma linha de OCR são número de lei/valor, não questão.
+INICIO_RE = re.compile(
+    r"(?mi)^[ \t]*(?:(?:quest[ãa]o|q)[ \t]*(?:n[ºo°]\.?[ \t]*)?|\()?(\d{1,3})"
+    r"(?:\)[ \t]*(?![\d])|[ \t]*(?:[.\-–:](?![ºª°\d])|(?=\n)))[ \t]*")
 # a) b) c)... sem consumir o espaço que vem depois (em "A) B)" o B) precisa do espaço que o A) usaria) e
 # aceitando o marcador no fim do texto. O ALT_RE original continua nas features do modelo (não mexer: o
 # modelo foi treinado com ele).
 ALT_SEQ_RE = re.compile(r"(?:^|\s)\(?([a-eA-E])[\)\.](?=\s|$)")
 # a) b) c)... só no início de linha (não consome a quebra de linha anterior, como o ALT_RE faz)
-ALT_LINHA_RE = re.compile(r"(?m)^[ 	]*\(?([a-eA-E])[\)\.]\s+")
+# Também "A - texto", "A – texto" e "a)texto" (sem espaço), formatos comuns de PDF/OCR.
+ALT_LINHA_RE = re.compile(r"(?m)^[ \t]*\(?([a-eA-E])(?:[\)\.]\s+|\)(?=\S)|[ \t]+[-–—][ \t]+)")
 # linhas de navegação/cabeçalho de página que vêm entre as questões em PDFs de cadernos
 RUIDO_RE = re.compile(
     r"(?mi)^[ \t]*(?:voltar ao sum[áa]rio|subsecretaria de educa[çc][ãa]o.*|ger[êe]ncia de ensino m[ée]dio"
@@ -47,7 +54,12 @@ CORTE_RE = re.compile(
     r"|bibliografia[ \t]*:?[ \t]*$)")
 # rótulos de cabeçalho de lista/prova ("Curso:", "Professor:", "Aluno:", "Data:")
 CAPA_RE = re.compile(
-    r"(?im)^[ \t]*(?:curso|professor[a]?|disciplina|alun[oa]|nome|data|turma|matr[íi]cula|per[íi]odo|semestre)[ \t]*:")
+    r"(?im)^[ \t]*(?:curso|professor[a]?|disciplina|alun[oa]|nome(?:[ \t]+do[ \t]+candidato)?|data|turma|matr[íi]cula"
+    r"|per[íi]odo|semestre|inscri[çc][ãa]o|n[º°o][ \t]*de[ \t]+inscri[çc][ãa]o|cargo|[óo]rg[ãa]o"
+    r"|cadernos?[ \t]+de[ \t]+(?:provas?|quest[õo]es))[ \t]*:")
+# prefixo de cabeçalho estendido: "Q1.", "Questão nº 1", "(1)" além de "1.", "Questão 1" e "(BANCA - ANO)"
+PREFIXO_EXT_RE = re.compile(
+    r"^\s*(?:(?:(?:quest[ãa]o|q)\s*(?:n[ºo°]\.?\s*)?)?\d{1,3}\s*(?:[.\)\-–:]\s*)?|\(\d{1,3}\)\s*)?(?:\([^)\n]{2,80}\)\s*)?", re.I)
 # "N. (BANCA - ANO) enunciado..." com texto de verdade (>= 40 caracteres): questão cujas alternativas são imagem
 PARECE_ENUNCIADO_RE = re.compile(
     r"(?s)^\s*\d{1,3}\s*[.\)]\s*(?:\([^)\n]{2,40}\)\s*\S.{39,}"      # "N. (BANCA - ANO) enunciado"
@@ -72,7 +84,9 @@ IMPERATIVO_RE = re.compile(
     r"|encontre|obtenha|esboce|desenhe|trace|compare|discorra|comente|defina|cite|liste|elabore|redija|escreva"
     r"|estime|verifique|deduza|construa|implemente|dimensione|projete|analise|discuta|apresente|enumere"
     r"|diferencie|caracterize|conceitue|interprete|represente|expresse|esquematize|avalie|compute|simule|plote"
-    r"|determinem|calculem|expliquem|justifiquem|resolvam|descrevam)(?![\wÀ-ú])")
+    r"|determinem|calculem|expliquem|justifiquem|resolvam|descrevam|aborde|responda|disserte|exponha|argumente|fundamente)(?![\wÀ-ú])")
+# comandos de prova aberta que não são verbo no imperativo: "Dissertação (máximo 30 linhas)", "Em que consiste ...?"
+COMANDO_EXTRA_RE = re.compile(r"(?i)\bem que consiste\b|\bdissertação\b|\bpe[çc]a\s+pr[áa]tic")
 # Infinitivo ("Determinar a tensão..."): comum em notícia ("vai analisar"), por isso só no início de frase
 INFINITIVO_RE = re.compile(
     r"(?i)(?:^|[.;:?!]\s+|\n\s*)(?:determinar|calcular|explicar|justificar|demonstrar|mostrar|provar|resolver"
@@ -148,6 +162,12 @@ def formatar(pergunta, alternativas, rng):
         pergunta = " ".join(str(pergunta).split()[:rng.randint(6, 20)])
     if rng.random() < 0.5:
         alts = [re.sub(r"^([a-e])\)", lambda m: m.group(1).upper() + ")", a) for a in alts]
+    r = rng.random()
+    if r < 0.05:    # "A - texto", "A – texto": marcador com travessão (PDF/OCR)
+        tr = rng.choice([" - ", " – "])
+        alts = [re.sub(r"^([a-eA-E])\)\s*", lambda m: m.group(1).upper() + tr, a) for a in alts]
+    elif r < 0.09:  # "a)texto": sem espaço depois do marcador
+        alts = [re.sub(r"^([a-eA-E]\))\s*", r"\1", a) for a in alts]
     sep = rng.choice(["\n", "\n\n", "\n \n", " "])
     return prefixo_aleatorio(rng) + str(pergunta).strip() + rng.choice(["\n", "\n\n"]) + sep.join(alts)
 
@@ -170,6 +190,11 @@ def carregar_dados():
     neg = textos[:]
     neg += [t[: rng.randint(150, 700)] for t in textos[: N_JORNAL // 4]]        # trechos curtos
     neg += [falsa_lista(t, rng) for t in textos[N_JORNAL // 4 : N_JORNAL // 2]]  # listas sem ser questão
+    # negativos difíceis: leis, resumos, receitas, quiz, instruções de prova, súmulas, capas, editais (negativos.py);
+    # o vocabulário vem das alternativas das próprias questões, para não ensinar "vocabulário jurídico = questão"
+    import negativos
+    alts = [a for _, al in pares[::3] for a in str(al).split(" | ")]
+    neg += negativos.gerar(N_DIFICEIS, seed=1, pool=alts)
     print(f"{len(pos)} questões, {len(neg)} negativos")
     return pos + neg, [1] * len(pos) + [0] * len(neg)
 
@@ -250,6 +275,191 @@ def fim_da_ultima(t, seq):
     return ult.end() + min(cortes)
 
 
+# ---------------------------------------------------------------- pré-processamento do texto (PDF/OCR)
+PAGINA_RE = re.compile(r"(?i)^[ \t]*(?:p[áa]g(?:ina|\.)?[ \t]*\d{1,4}(?:[ \t]*(?:de|/)[ \t]*\d{1,4})?|[-–][ \t]*\d{1,4}[ \t]*[-–])[ \t]*$")
+NUMERO_SOZINHO_RE = re.compile(r"^[ \t]*\d{1,3}[ \t]*$")
+NUMERACAO_SOZINHA_RE = re.compile(r"(?i)^[ \t]*(?:quest[ãa]o[ \t]*\d{1,3}[ \t]*[.\)\-–:]?|\d{1,3}[.\)]|\(\d{1,3}\))[ \t]*$")
+MARCADOR_LINHA_RE = re.compile(r"(?i)^[ \t]*(?:\(?[a-e][\)\.]|\(?\d{1,3}[\)\.]|quest[ãa]o\b|q\d)")
+SUMARIO_RE = re.compile(r"(?m)^[^\n]*(?:\.{4,}|…{2,}|(?:\. ){4,})[ \t]*\d{1,4}[ \t]*$\n?")
+SUMARIO_TITULO_RE = re.compile(r"(?im)^[ \t]*(?:sum[áa]rio|[íi]ndice)[ \t]*$\n?")
+RODAPE_PALAVRAS_RE = re.compile(r"(?i)\b(?:concurso|caderno|tribunal|p[áa]gina|prova|edital|c[óo]digo|ministério|secretaria|cebraspe|cespe|fcc|fgv|vunesp)\b")
+CERTO_ERRADO_LINHA_RE = re.compile(r"(?i)^[ \t]*(?:\(\s*\)\s*)?(?:certo|errado|c|e)[ \t]*$")
+
+
+def juntar_hifenizacao(t, vocab=None):
+    """"adminis-\ntração" -> "administração" (hífen de quebra de linha do PDF/OCR). Palavra composta quebrada no hífen
+    ("Advogado-\nGeral") perde só a quebra. Com `vocab` (vocabulário do modelo), a junção sem hífen só vale se a palavra
+    existir ou se as duas metades não forem palavras; "ex-\nprefeito" mantém o hífen. Não mexe em "a)"/"1." depois."""
+    def juntar(m):
+        a, b = m.group(1), m.group(2)
+        if b[:1].isupper():
+            return f"{a}-{b}"
+        if vocab is not None:
+            ja, jb = re.sub(r"[^\wÀ-ÿ]", "", a).lower(), re.sub(r"[^\wÀ-ÿ]", "", b).lower()
+            if (ja + jb) not in vocab and ja in vocab and jb in vocab:
+                return f"{a}-{b}"
+        return a + b
+    return re.sub(r"([A-Za-zÀ-ÿ]+)-[ \t]*\n[ \t]*([A-Za-zÀ-ÿ]+)(?![\)\.](?:\s|$))", juntar, t)
+
+
+def remover_sumario(t):
+    """Linhas de sumário com pontilhado ("1. Língua Portuguesa ...... 3") e o título "SUMÁRIO"/"ÍNDICE"."""
+    if not SUMARIO_RE.search(t):
+        return t
+    t = SUMARIO_RE.sub("", t)
+    return SUMARIO_TITULO_RE.sub("", t)
+
+
+def remover_ruido_repetido(t):
+    """Cabeçalho/rodapé de página que se repete (normalizando dígitos), "Página 3 de 12" e número de página solto
+    ao lado deles ou no meio de uma frase. Não toca em marcadores de alternativa/questão nem em Certo/Errado."""
+    linhas = t.split("\n")
+
+    def chave(l):
+        return re.sub(r"\d+", "#", re.sub(r"\s+", " ", l.strip().lower()))
+
+    cont = Counter(chave(l) for l in linhas if l.strip())
+    apagar = set()
+    for i, l in enumerate(linhas):
+        s = l.strip()
+        if not s:
+            continue
+        if PAGINA_RE.match(l):
+            apagar.add(i)
+            continue
+        if len(s) < 10 or len(s) > 100 or len(s.split()) < 2 or MARCADOR_LINHA_RE.match(s) or CERTO_ERRADO_LINHA_RE.match(s):
+            continue
+        # rodapé/cabeçalho começa em maiúscula ou dígito e não é meia-frase (linha que acaba em hífen/vírgula, ou em
+        # ponto sem palavra típica de rodapé: pedaço de alternativa que se repete)
+        if not (s[0].isupper() or s[0].isdigit()) or s.endswith(("-", ",", ";", ":")):
+            continue
+        if s.endswith(".") and not RODAPE_PALAVRAS_RE.search(s):
+            continue
+        if i > 0 and any(NUMERACAO_SOZINHA_RE.match(x) for x in linhas[max(0, i - 2):i] if x.strip()):
+            continue            # "1.\nCESPE 2018 - TCE/PB": metadado da questão, não rodapé de página
+        if cont[chave(l)] >= 3:
+            apagar.add(i)
+    if not apagar:
+        return t
+
+    def vizinho_nao_vazio(i, passo):
+        j = i + passo
+        while 0 <= j < len(linhas) and not linhas[j].strip():
+            j += passo
+        return j if 0 <= j < len(linhas) else None
+
+    # número de página solto colado ao rodapé removido ("12\\nCONCURSO PÚBLICO - ANALISTA")
+    for i in list(apagar):
+        for passo in (-1, 1):
+            j = vizinho_nao_vazio(i, passo)
+            while j is not None and (j in apagar):
+                j = vizinho_nao_vazio(j, passo)
+            if j is not None and NUMERO_SOZINHO_RE.match(linhas[j]):
+                apagar.add(j)
+    saida = [l for i, l in enumerate(linhas) if i not in apagar]
+    return "\n".join(saida)
+
+
+def remover_numero_no_meio_da_frase(t):
+    """Número de página sozinho numa linha, no meio de uma frase ("...obrigação\\n\\n12\\n\\ncuja despesa"): a linha anterior
+    não termina a frase e a seguinte continua em minúscula."""
+    linhas = t.split("\n")
+    saida = []
+    for i, l in enumerate(linhas):
+        if NUMERO_SOZINHO_RE.match(l):
+            ant = next((x for x in reversed(saida) if x.strip()), "")
+            prox = next((x for x in linhas[i + 1:] if x.strip()), "")
+            if ant and prox and not re.search(r"[.?!:;)\"”»]\s*$", ant) and prox.lstrip()[:1].islower():
+                continue
+        saida.append(l)
+    return "\n".join(saida)
+
+
+def linearizar_colunas(t):
+    """PDF de duas colunas extraído em modo "layout" (colunas lado a lado na mesma linha): acha a calha vertical
+    (colunas de caracteres vazias em quase todas as linhas) e lê a coluna esquerda inteira antes da direita.
+    Linhas que cruzam a calha (títulos) fecham a seção. Textos de uma coluna só passam intactos."""
+    t = t.expandtabs(8)
+    linhas = [l.rstrip() for l in t.split("\n")]
+    nao_vazias = [l for l in linhas if l.strip()]
+    if len(nao_vazias) < 6:
+        return t
+    largura = max(len(l) for l in nao_vazias)
+    if largura < 50:
+        return t
+    n = len(nao_vazias)
+    ocup = [0] * (largura + 1)
+    for l in nao_vazias:
+        for c, ch in enumerate(l):
+            if ch != " ":
+                ocup[c] += 1
+    tol = max(1, int(0.06 * n))
+    lo, hi = int(largura * 0.22), int(largura * 0.78)
+    melhor = None
+    c = lo
+    while c < hi:
+        if ocup[c] <= tol:
+            ini = c
+            while c < hi and ocup[c] <= tol:
+                c += 1
+            if c - ini >= 2 and (melhor is None or c - ini > melhor[1] - melhor[0]):
+                melhor = (ini, c)
+        else:
+            c += 1
+    if not melhor:
+        return t
+    g0, g1 = melhor
+    esq = [l for l in nao_vazias if l[:g0].strip()]
+    dir_ = [l for l in nao_vazias if len(l) > g1 and l[g1:].strip()]
+    ambas = [l for l in nao_vazias if l[:g0].strip() and len(l) > g1 and l[g1:].strip()]
+    if len(esq) < 0.3 * n or len(dir_) < 0.3 * n or len(ambas) < max(3, 0.2 * n):
+        return t
+    saida, col_e, col_d = [], [], []
+
+    def fechar():
+        while col_e and not col_e[-1].strip():
+            col_e.pop()
+        while col_d and not col_d[-1].strip():
+            col_d.pop()
+        if col_e:
+            saida.extend(col_e)
+        if col_d:
+            primeira = next((x for x in col_d if x.strip()), "")
+            if col_e and (INICIO_RE.match(primeira) or QUESTAO_RE.match(primeira)):
+                saida.append("")
+            saida.extend(col_d)
+        if col_e or col_d:
+            saida.append("")
+        col_e.clear()
+        col_d.clear()
+
+    for l in linhas:
+        if not l.strip():
+            col_e.append("")
+            col_d.append("")
+            continue
+        if l[g0:g1].strip():          # cruza a calha: título/linha larga, fecha a seção
+            fechar()
+            saida.append(l)
+            continue
+        col_e.append(l[:g0].rstrip())
+        col_d.append(l[g1:].strip() if len(l) > g1 else "")
+    fechar()
+    return "\n".join(saida)
+
+
+def preprocessar(texto, vocab=None):
+    """Limpezas comuns do texto que vem de PDF/OCR, antes de segmentar."""
+    t = str(texto).replace("\r\n", "\n").replace("\r", "\n")
+    paginas = t.split("\f")
+    t = "\n\n".join(linearizar_colunas(p) for p in paginas)
+    t = remover_sumario(t)
+    t = remover_ruido_repetido(t)
+    t = remover_numero_no_meio_da_frase(t)
+    t = juntar_hifenizacao(t, vocab)
+    return t
+
+
 GABARITO_RE = re.compile(r"^\s*(gabarito|respostas?)\b", re.I)
 
 
@@ -267,16 +477,23 @@ def separar_gabarito(texto):
         resto = texto[fim_titulo:].strip()
         texto_questoes = texto[: titulo.start()].strip()
     else:
-        titulo = re.search(
-            r"(?i)\b(?:gabarito|respostas?[ \t]+comentadas?|chave[ \t]+de[ \t]+respostas?)\b",
-            texto,
-        )
+        # sem título em linha própria: "Gabarito: 1-E 2-C" -- a palavra só vale se vier seguida de pares número-letra
+        # ("Conforme o gabarito oficial divulgado, ..." no meio do enunciado não é gabarito)
+        titulo = None
+        for m in re.finditer(
+                r"(?i)\b(?:gabaritos?|respostas?[ \t]+comentadas?|chave[ \t]+de[ \t]+respostas?)\b"
+                r"(?:[ \t]+(?:oficial|comentado|preliminar|definitivo|final))?[ \t]*[:\-–]?\s*", texto):
+            if re.match(r"(?i)\(?(?:quest[aã]o[ \t]*)?\d{1,3}[ \t]*[)\].:=\-–]?[ \t]*(?:alternativa[ \t]+)?"
+                        r"(?:[A-E]|certo|errado|correta|incorreta)\b", texto[m.end():]):
+                titulo = m
+                break
         if not titulo:
             return texto, {}
         texto_questoes = texto[: titulo.start()].strip()
         resto = texto[titulo.end():].strip()
 
     respostas = {}
+    resto = tabela_horizontal_para_pares(resto.replace("|", " "))
     pares = re.finditer(
         r"(?<![\wÀ-ú])"
         r"(?:quest[aã]o[ \t]*)?"
@@ -292,6 +509,24 @@ def separar_gabarito(texto):
         resposta = m.group(2).upper()
         respostas[numero] = resposta
     return texto_questoes, respostas
+
+
+def tabela_horizontal_para_pares(resto):
+    """Gabarito em duas linhas ("1 2 3 4 5" / "A B C D E"): pareia pela posição e devolve "1-A 2-B ...". Outras linhas
+    ficam como estão."""
+    linhas = resto.split("\n")
+    saida, i = [], 0
+    while i < len(linhas):
+        nums = linhas[i].split()
+        if i + 1 < len(linhas) and len(nums) >= 2 and all(re.fullmatch(r"\d{1,3}", x) for x in nums):
+            letras = linhas[i + 1].split()
+            if len(letras) == len(nums) and all(re.fullmatch(r"(?i)[A-E]|certo|errado|c|e", x) for x in letras):
+                saida.append(" ".join(f"{n}-{l}" for n, l in zip(nums, letras)))
+                i += 2
+                continue
+        saida.append(linhas[i])
+        i += 1
+    return "\n".join(saida)
 
 
 def separar_por_alternativas(t):
@@ -369,25 +604,47 @@ def anexar_textos_de_apoio(blocos):
     return blocos
 
 
-def separar_questoes(texto):
-    """Divide um texto com várias questões numeradas (1., 2) ..., Questão 3) em blocos."""
-    t = texto.strip()
-    # "2 ." sozinho numa linha (denominador de fração, resto de equação) não abre questão;
-    # só "Questão 2" com quebra de linha pode ficar sem texto na mesma linha
+JULGUE_INSTRUCAO_RE = re.compile(r"(?is)^\s*(?:julgue|considere|analise|leia|com base|a respeito|acerca)\b")
+
+
+def _intro_de_itens(trecho):
+    """O trecho (desde o início da questão anterior) termina numa introdução de itens ("Considere as afirmações:") e ainda
+    não tem alternativas: o "1." que vem depois é um item do enunciado, não uma nova questão."""
+    if achar_alternativas(trecho)[1]:
+        return False
+    fim = trecho.rstrip()
+    ultima = fim.split("\n")[-1] if fim else ""
+    if OBJETIVA_RE.search(fim[-250:]):
+        return False                      # "assinale...:" / "julgue os itens:" -> o que vem depois é outra questão
+    return bool(re.search(r":\s*$", fim) or re.search(
+        r"(?i)(?:afirmativas?|afirma[çc][õo]es|assertivas?|proposi[çc][õo]es|asser[çc][õo]es|itens|seguintes|considere)[^.?!]{0,80}$", ultima)
+        and not re.search(r"[.?!]\s*$", fim))
+
+
+def _escolher_inicios(t):
+    """Posições (matches) que abrem questão numerada, em ordem."""
     cands = [m for m in INICIO_RE.finditer(t)
-             if t[m.end():].split("\n", 1)[0].strip() or re.match(r"(?i)\s*quest", m.group(0))]
+             if t[m.end():].split("\n", 1)[0].strip() or re.match(r"(?i)\s*(?:quest|q\d)", m.group(0))]
     cands = [(m, False) for m in cands]
     ja = {m.start() for m, _ in cands}
     cands += [(m, True) for m in INICIO_SEM_PONTO_RE.finditer(t) if m.start() not in ja]
     ja = {m.start() for m, _ in cands}
     cands += [(m, False) for m in QUESTAO_RE.finditer(t) if m.start() not in ja]
     cands.sort(key=lambda c: c[0].start())
-    # mantém só uma numeração crescente (1,2,3...) para não cortar em números soltos
-    # Também aceita: recomeço em 1 (nova atividade/seção) e questão fora de ordem ("10." antes de "9.",
-    # comum quando o PDF tem duas colunas)
-    escolhidos, ultimo, vistos = [], 0, set()
-    for m, sem_ponto in cands:
+    escolhidos, ultimo, vistos, item_n = [], 0, set(), None
+    for idx, (m, sem_ponto) in enumerate(cands):
         n = int(m.group(1))
+        ini_prev = escolhidos[-1].start() if escolhidos else 0
+        trecho = t[ini_prev:m.start()]
+        if escolhidos:
+            # itens "1. 2. 3." dentro do enunciado ("Considere as afirmações:")
+            if item_n is not None and n == item_n + 1 and not achar_alternativas(trecho)[1]:
+                item_n = n
+                continue
+            if _intro_de_itens(trecho):
+                item_n = n
+                continue
+        item_n = None
         if sem_ponto:  # "12 O elemento": sem pontuação, só vale como a próxima exata da sequência
             if escolhidos and n == ultimo + 1:
                 escolhidos.append(m)
@@ -396,26 +653,45 @@ def separar_questoes(texto):
             continue
         reinicio = n == 1 and ultimo > 1
         fora_de_ordem = ultimo - 3 <= n < ultimo and n not in vistos
+        proximo = n == ultimo + 1
+        salto = False
+        if escolhidos and n > ultimo + 1:
+            fim_bloco = cands[idx + 1][0].start() if idx + 1 < len(cands) else len(t)
+            salto = len(achar_alternativas(t[m.end():fim_bloco])[1]) >= 3     # questões puladas/ausentes
         if reinicio:
             vistos = set()
-        if n == ultimo + 1 or (not escolhidos and n >= 1) or n > ultimo or reinicio or fora_de_ordem:
+        if not escolhidos or proximo or reinicio or fora_de_ordem or salto:
             escolhidos.append(m)
             vistos.add(n)
             if not fora_de_ordem:
                 ultimo = n
+    return escolhidos
+
+
+def _separar(texto):
+    """Divide em blocos de questão e devolve (blocos, instrucao_do_grupo)."""
+    t = texto.strip()
+    escolhidos = _escolher_inicios(t)
+    if len(escolhidos) == 1:
+        # uma questão numerada só: "A) e B)" soltos no enunciado não podem partir a questão em duas
+        return [t], ""
     if len(escolhidos) < 2:
-        return separar_por_alternativas(t) or [t]
+        return (separar_por_alternativas(t) or [t]), ""
     cortes = [m.start() for m in escolhidos] + [len(t)]
     blocos = [t[a:b].strip() for a, b in zip(cortes, cortes[1:])]
     antes = t[: cortes[0]].strip()
+    instrucao = ""
     if antes:
-        # texto antes da 1ª questão: se for curto (ou tiver alternativas) é parte dela; capa/sumário/
-        # apresentação de caderno não é, e não pode ser colado na questão 1
-        if achar_alternativas(antes)[1]:
+        # texto antes da 1ª questão: alternativas -> bloco próprio; capa/sumário -> descarta; "Texto para as questões
+        # 1 e 2" -> bloco próprio (o apoio é distribuído às questões citadas); "Julgue os itens a seguir" -> instrução
+        # do grupo (vai no cabeçalho); banca/ano -> fica junto da questão; o resto (título de seção, "TEXTO I") sai
+        if achar_alternativas(antes)[1] or APOIO_RE.search(antes):
             blocos.insert(0, antes)
         elif len(CAPA_RE.findall(antes)) >= 2:
-            pass  # "Curso: ... Professor: ... Aluno: ... Data:": cabeçalho de lista, não é parte da questão 1
-        elif len(antes) <= 400:
+            pass
+        elif len(antes) <= 400 and JULGUE_INSTRUCAO_RE.match(antes):
+            instrucao = limpar(antes)
+        elif len(antes) <= 400 and META_RE.search(antes):
             blocos[0] = antes + "\n" + blocos[0]
     blocos = anexar_textos_de_apoio(blocos)
     # bloco sem alternativas (ex.: texto de apoio) é anexado à questão seguinte
@@ -432,9 +708,14 @@ def separar_questoes(texto):
     if pendente and saida:
         saida[-1] += "\n" + pendente
     if len(saida) >= 2:
-        return saida
+        return saida, instrucao
     # numeração só no gabarito ("1)A 2)E ...") ou em itens soltos: segmenta pelas alternativas
-    return separar_por_alternativas(t) or saida or [t]
+    return (separar_por_alternativas(t) or saida or [t]), instrucao
+
+
+def separar_questoes(texto):
+    """Divide um texto com várias questões numeradas (1., 2) ..., Questão 3) em blocos."""
+    return _separar(texto)[0]
 
 
 def separar_resposta(t):
@@ -448,7 +729,7 @@ def separar_resposta(t):
         return t, None, fontes
     m = marcas[-1]
     antes = t[: m.start()].rstrip()
-    if len(PREFIXO_RE.sub("", antes, count=1).strip()) < 15:   # "Resposta:" no começo não fecha enunciado
+    if len(PREFIXO_EXT_RE.sub("", antes, count=1).strip()) < 15:   # "Resposta:" no começo não fecha enunciado
         return t, None, fontes
     resposta = t[m.end():].strip()
     if m.group(1):                                          # "(Resposta: 125,4 kN.)" -> sem o ")" que fecha
@@ -459,7 +740,7 @@ def separar_resposta(t):
 def tem_comando(texto):
     """Comando de exercício discursivo: "Determine...", "calcule...", "Determinar a tensão..." ou uma pergunta
     no fim ("Qual é a tensão na barra?"); um "?" no meio do texto é citação de notícia."""
-    return bool(IMPERATIVO_RE.search(texto) or INFINITIVO_RE.search(texto)
+    return bool(IMPERATIVO_RE.search(texto) or INFINITIVO_RE.search(texto) or COMANDO_EXTRA_RE.search(texto)
                 or re.search(r"\?[\s\"'”»)]*$", texto))
 
 
@@ -484,34 +765,77 @@ def eh_discursiva(t):
     sem, resposta, _ = separar_resposta(t)
     if alternativas_reais(sem, resposta)[1] or OBJETIVA_RE.search(sem):
         return False
-    corpo = PREFIXO_RE.sub("", sem, count=1).strip()
+    corpo = PREFIXO_EXT_RE.sub("", sem, count=1).strip()
     return len(corpo) >= 30 and (resposta is not None or tem_comando(corpo))
 
 
-def extrair(texto):
+# "Certo"/"Errado", "( ) Certo ( ) Errado", "( ) C ( ) E", "(C ou E)" no fim da assertiva Cespe/Cebraspe
+CE_PALAVRAS_FIM_RE = re.compile(
+    r"(?is)[\s:\-–]*(?:\(\s*\)\s*)?\bcerto\b[\s/,;|\-–]*(?:ou)?[\s/,;|\-–]*(?:\(\s*\)\s*)?\berrado\b[\s.]*$")
+CE_CAIXAS_FIM_RE = re.compile(r"(?is)[\s:\-–]*\(\s*\)\s*c\b[\s/,;|\-–]*\(\s*\)\s*e\b[\s.]*$")
+CE_PAREN_FIM_RE = re.compile(r"(?is)[\s:\-–]*\(\s*(?:c\s*ou\s*e|certo\s*ou\s*errado)\s*\)[\s.]*$")
+JULGUE_RE = re.compile(r"(?i)\bjulgue\b|\b(?:o|os)\s+itens?\s+(?:a\s+seguir|seguintes?|subsequentes?|abaixo)\b")
+ASSINALE_RE = re.compile(r"(?i)(?<![\wÀ-ú])(?:assinal\w*|marque|alternativas?|op[çc](?:ão|ões|ao|oes))(?![\wÀ-ú])")
+CE_ALTS = ["C) Certo", "E) Errado"]
+
+
+def cortar_certo_errado(corpo):
+    """(corpo_sem_as_opcoes, achou): tira "Certo/Errado", "( ) C ( ) E" ou "(C ou E)" do fim do texto."""
+    for rx in (CE_CAIXAS_FIM_RE, CE_PALAVRAS_FIM_RE, CE_PAREN_FIM_RE):
+        m = rx.search(corpo)
+        if m and m.start() > 0:
+            return corpo[:m.start()].rstrip(), True
+    return corpo, False
+
+
+def assertiva_certo_errado(corpo):
+    """Texto afirmativo, sem comando e sem palavras de objetiva ("assinale"...): assertiva Cespe/Cebraspe, que o aluno
+    julga Certo ou Errado mesmo quando o PDF não traz as opções."""
+    c = PREFIXO_EXT_RE.sub("", corpo, count=1).strip()
+    if len(c) < 25 or ASSINALE_RE.search(c) or c.rstrip().endswith("?"):
+        return False
+    return not tem_comando(c)
+
+
+def com_instrucao(cabecalho, instrucao):
+    """"Julgue os itens a seguir..." antes do grupo: entra no cabeçalho de cada questão do grupo."""
+    if not instrucao:
+        return cabecalho
+    return instrucao if cabecalho == "Não informado" else f"{cabecalho} {instrucao}"
+
+
+def extrair(texto, instrucao=""):
     """Separa cabeçalho, enunciado e alternativas de UMA questão."""
     t = texto.strip()
     if eh_discursiva(t):
-        return extrair_discursiva(t)
+        return extrair_discursiva(t, instrucao)
     ini, alts = achar_alternativas(t)
     if alts:
         corpo = t[:ini]
         alternativas = [f"{l}) {limpar(t[a:b])}" for l, a, b in alts]
     else:
-        corpo = t
-        certo_errado = re.search(r"\bcerto\b", t, re.I) and re.search(r"\berrado\b", t, re.I)
-        alternativas = ["C) Certo", "E) Errado"] if certo_errado else []
+        corpo, tinha_opcoes = cortar_certo_errado(t)
+        palavras = bool(re.search(r"\bcerto\b", t, re.I) and re.search(r"\berrado\b", t, re.I))
+        if tinha_opcoes or palavras or JULGUE_RE.search(t) or (
+                not ASSINALE_RE.search(t) and assertiva_certo_errado(corpo)):
+            alternativas = list(CE_ALTS)
+        elif ASSINALE_RE.search(t):
+            alternativas = []          # objetiva cujas alternativas estão em imagem: o back as lê de lá
+        else:
+            return extrair_discursiva(t, instrucao)
+        if palavras and not tinha_opcoes:
+            corpo = t
     cabecalho, enunciado = separar_cabecalho(corpo)
     return {
-        "cabecalho": cabecalho,
+        "cabecalho": com_instrucao(cabecalho, instrucao),
         "enunciado": enunciado,
         "alternativas": alternativas,
-        "tipo": "CERTO_ERRADO" if alternativas == ["C) Certo", "E) Errado"] else "OBJETIVA",
+        "tipo": "CERTO_ERRADO" if alternativas == CE_ALTS else "OBJETIVA",
         "resposta": None,
     }
 
 
-def extrair_discursiva(t):
+def extrair_discursiva(t, instrucao=""):
     """Questão aberta: enunciado inteiro (com os subitens "(a) (b)"), sem alternativas, e a resposta esperada
     ("(Resposta: 125,4 kN.)") separada do enunciado. O crédito "Fonte: ..." fica no fim do enunciado."""
     sem, resposta, fontes = separar_resposta(t)
@@ -519,7 +843,7 @@ def extrair_discursiva(t):
     if fontes:
         enunciado += "\n\n" + "\n".join(fontes)
     return {
-        "cabecalho": cabecalho,
+        "cabecalho": com_instrucao(cabecalho, instrucao),
         "enunciado": enunciado,
         "alternativas": [],
         "tipo": "DISCURSIVA",
@@ -530,7 +854,7 @@ def extrair_discursiva(t):
 def separar_cabecalho(corpo):
     """(cabeçalho, enunciado) do texto da questão sem as alternativas."""
     # cabeçalho: numeração e "(BANCA - ANO)" no começo; o resto da frase é enunciado
-    m = PREFIXO_RE.match(corpo)
+    m = PREFIXO_EXT_RE.match(corpo)
     cab = [m.group(0).strip()] if m and m.group(0).strip() else []
     resto = corpo[m.end():] if m else corpo
     if cab and "(" in cab[0]:
@@ -552,26 +876,50 @@ def separar_cabecalho(corpo):
 PISO_DISCURSIVA = 0.02
 
 
+INSTRUCAO_PROVA_RE = re.compile(
+    r"(?i)\b(?:caderno|cart[ãa]o|candidato|calculadora|fiscal|folha de respostas?|caneta|assinatura|inscri[çc][ãa]o|"
+    r"edital|tempo de prova|dura[çc][ãa]o da prova|boa sorte)\b")
+
+
 def parece_discursiva(b):
     """Bloco que o classificador rejeitou, mas é questão discursiva: além de eh_discursiva, precisa começar com
     número de questão ou trazer a resposta escrita ("Resposta: ...")."""
     if not eh_discursiva(b):
         return False
     sem, resposta, _ = separar_resposta(b)
-    return resposta is not None or bool(INICIO_RE.match(sem) or INICIO_SEM_PONTO_RE.match(sem))
+    if INSTRUCAO_PROVA_RE.search(sem):
+        return False          # "1. Verifique se o caderno contém 60 questões.": instrução de prova, não exercício
+    corpo = PREFIXO_EXT_RE.sub("", sem, count=1).strip()
+    return (resposta is not None or bool(INICIO_RE.match(sem) or INICIO_SEM_PONTO_RE.match(sem))
+            or bool(IMPERATIVO_RE.match(corpo)) or bool(COMANDO_EXTRA_RE.match(corpo)))
+
+
+_VOCAB = {}
+
+
+def vocabulario(modelo):
+    """Palavras (sem bigramas) que o TF-IDF do modelo conhece; serve para decidir hifenização de quebra de linha."""
+    if id(modelo) not in _VOCAB:
+        try:
+            v = modelo.named_steps["tfidfvectorizer"].vocabulary_
+            _VOCAB[id(modelo)] = {w for w in v if " " not in w}
+        except Exception:
+            _VOCAB[id(modelo)] = None
+    return _VOCAB[id(modelo)]
 
 
 def analisar_todas(texto, modelo=None, gabarito_texto=None):
     """Segmenta o texto em questões, classifica e estrutura cada uma."""
     modelo = modelo or joblib.load(MODELO)
+    texto = preprocessar(texto, vocabulario(modelo))
     texto_sem_gabarito, gabarito = separar_gabarito(texto)
     if gabarito_texto:
         _, gabarito_separado = separar_gabarito(
             "Gabarito\n" + str(gabarito_texto).strip()
         )
         gabarito.update(gabarito_separado)
-    blocos = [CORTE_RE.split(b, maxsplit=1)[0].strip()
-              for b in separar_questoes(RUIDO_RE.sub("", texto_sem_gabarito))]
+    blocos_brutos, instrucao = _separar(RUIDO_RE.sub("", texto_sem_gabarito))
+    blocos = [CORTE_RE.split(b, maxsplit=1)[0].strip() for b in blocos_brutos]
     blocos = [b for b in blocos if b] or [""]
     probs = modelo.predict_proba(blocos)[:, 1]
     saida = []
@@ -588,7 +936,7 @@ def analisar_todas(texto, modelo=None, gabarito_texto=None):
         if p < 0.5:
             saida.append({"is_question": False, "probabilidade": float(p)})
         else:
-            resultado = extrair(b)
+            resultado = extrair(b, instrucao)
             numero = INICIO_RE.match(b)
             if not numero:
                 numero = QUESTAO_RE.search(b)
@@ -596,7 +944,9 @@ def analisar_todas(texto, modelo=None, gabarito_texto=None):
             resposta = gabarito.get(numero)
             if resposta in ("C", "E") and resultado["tipo"] == "CERTO_ERRADO":
                 resposta = "CERTO" if resposta == "C" else "ERRADO"
-            resultado["resposta"] = resposta
+            # não apaga a resposta esperada de discursiva (extraída de "Resposta: ...") quando o documento não tem bloco de gabarito
+            if resposta is not None or resultado.get("resposta") is None:
+                resultado["resposta"] = resposta
             saida.append({"is_question": True, "probabilidade": float(p), **resultado})
     return saida
 
