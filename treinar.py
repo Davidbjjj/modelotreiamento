@@ -819,6 +819,9 @@ def com_instrucao(cabecalho, instrucao):
     return instrucao if cabecalho == "Não informado" else f"{cabecalho} {instrucao}"
 
 
+SOMA_RE = re.compile(r"(?m)^[ \t]*\(?01\)[ \t]+\S[\s\S]*?^[ \t]*\(?02\)[ \t]+\S[\s\S]*?^[ \t]*\(?04\)[ \t]+\S|\(01\)[ \t]+\S[\s\S]*?\(02\)[ \t]+\S[\s\S]*?\(04\)[ \t]+\S")
+
+
 def extrair(texto, instrucao=""):
     """Separa cabeçalho, enunciado e alternativas de UMA questão."""
     t = texto.strip()
@@ -828,6 +831,9 @@ def extrair(texto, instrucao=""):
     if alts:
         corpo = t[:ini]
         alternativas = [f"{l}) {limpar(t[a:b])}" for l, a, b in alts]
+    elif SOMA_RE.search(t):
+        # questão de soma ("(01) ... (02) ... (04) ..."): nem objetiva nem Certo/Errado; vai como aberta, com os itens no enunciado
+        return extrair_discursiva(t, instrucao)
     else:
         corpo, tinha_opcoes = cortar_certo_errado(t)
         palavras = bool(re.search(r"\bcerto\b", t, re.I) and re.search(r"\berrado\b", t, re.I))
