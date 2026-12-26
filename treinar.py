@@ -195,6 +195,8 @@ def carregar_dados():
     import negativos
     alts = [a for _, al in pares[::3] for a in str(al).split(" | ")]
     neg += negativos.gerar(N_DIFICEIS, seed=1, pool=alts)
+    import positivos
+    pos += positivos.gerar(2500, seed=2)
     print(f"{len(pos)} questões, {len(neg)} negativos")
     return pos + neg, [1] * len(pos) + [0] * len(neg)
 
@@ -471,7 +473,18 @@ GABARITO_TITULO_RE = re.compile(
 
 def separar_gabarito(texto):
     """Separa o bloco de gabarito das questões e retorna (texto_sem_gabarito, respostas)."""
-    titulo = GABARITO_TITULO_RE.search(texto)
+    titulo = None
+    for m in GABARITO_TITULO_RE.finditer(texto):
+        # "Resposta(s):" sozinho na linha, no fim de uma questão discursiva, não abre gabarito: só vale se vier
+        # seguido de pares número-letra (ou de nada, no fim do texto); "Gabarito"/"Chave" valem sempre
+        if not re.match(r"(?i)respostas?(?:\s+comentadas?)?$", m.group(1).strip()):
+            titulo = m
+            break
+        seguinte = texto[m.end():].lstrip()
+        if not seguinte or re.match(r"(?i)\(?(?:quest[aã]o[ \t]*)?\d{1,3}[ \t]*[)\].:=\-–]?[ \t]*(?:alternativa[ \t]+)?"
+                                    r"(?:[A-E]|certo|errado|correta|incorreta)\b", seguinte):
+            titulo = m
+            break
     if titulo:
         fim_titulo = titulo.end()
         resto = texto[fim_titulo:].strip()
@@ -613,6 +626,8 @@ def _intro_de_itens(trecho):
     if achar_alternativas(trecho)[1]:
         return False
     fim = trecho.rstrip()
+    # "Resposta(s):" no fim de uma discursiva (sem texto depois) não introduz itens
+    fim = re.sub(r"(?i)\n[ \t]*respostas?[ \t]*:[ \t]*(?:\n[ \t]*\d{0,3}[ \t]*)*$", "", fim).rstrip()
     ultima = fim.split("\n")[-1] if fim else ""
     if OBJETIVA_RE.search(fim[-250:]):
         return False                      # "assinale...:" / "julgue os itens:" -> o que vem depois é outra questão
@@ -922,6 +937,24 @@ def analisar_todas(texto, modelo=None, gabarito_texto=None):
     blocos = [CORTE_RE.split(b, maxsplit=1)[0].strip() for b in blocos_brutos]
     blocos = [b for b in blocos if b] or [""]
     probs = modelo.predict_proba(blocos)[:, 1]
+    # Numeração contígua: um bloco com alternativas, entre duas questões aceitas de numeração vizinha (n-1 e n+1),
+    # é questão mesmo com probabilidade baixa (enunciados só com fórmulas, tabelas ou figuras derrubam o classificador)
+    def _num(b):
+        m = INICIO_RE.match(b) or QUESTAO_RE.search(b)
+        return int(m.group(1)) if m else None
+    nums = [_num(b) for b in blocos]
+    aceitos = {n for n, p in zip(nums, probs) if n is not None and p >= 0.5}
+    probs = list(probs)
+    mudou = True
+    while mudou:
+        mudou = False
+        for i, (b, n) in enumerate(zip(blocos, nums)):
+            if n is None or not (0.02 <= probs[i] < 0.5) or not alternativas_com_texto(b):
+                continue
+            if ((n - 1) in aceitos and (n + 1) in aceitos) or ((n - 1) in aceitos and (n - 2) in aceitos) or ((n + 1) in aceitos and (n + 2) in aceitos):
+                probs[i] = 0.5
+                aceitos.add(n)
+                mudou = True
     saida = []
     for b, p in zip(blocos, probs):
         # Questão numerada, com enunciado e sem alternativas no texto (ficam em imagem): o classificador
