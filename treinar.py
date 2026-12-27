@@ -747,6 +747,9 @@ def separar_resposta(t):
     if len(PREFIXO_EXT_RE.sub("", antes, count=1).strip()) < 15:   # "Resposta:" no começo não fecha enunciado
         return t, None, fontes
     resposta = t[m.end():].strip()
+    resposta = re.sub(r"\n[ \t]*\n?[ \t]*\d{1,3}[ \t]*$", "", resposta).strip()   # número de página colado no fim
+    if re.fullmatch(r"\d{1,3}", resposta):                  # número de página solto depois de "Respostas:" vazio (valor numa imagem)
+        resposta = ""
     if m.group(1):                                          # "(Resposta: 125,4 kN.)" -> sem o ")" que fecha
         resposta = re.sub(r"\)\s*[.;]?\s*$", "", resposta).strip()
     return antes, limpar(resposta), fontes
